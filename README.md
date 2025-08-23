@@ -22,14 +22,11 @@ cd ai-meeting-notetaker-python
 # Install dependencies
 pip install -r requirements.txt
 
-# Copy environment file
-cp .env.example .env
-
 # Run the application
 python app.py
 ```
 
-### Option 2: Docker (Recommended)
+### Option 2: Docker 
 ```bash
 # Clone repository
 git clone <repository-url>
@@ -39,7 +36,7 @@ cd ai-meeting-notetaker-python
 docker-compose up --build
 ```
 
-Open http://localhost:5000 in your browser!
+Open http://localhost:5001 in your browser!
 
 ## Configuration
 
@@ -195,7 +192,7 @@ OPENAI_API_KEY=your_openai_api_key
 ```bash
 # Use production WSGI server
 pip install gunicorn
-gunicorn -w 4 -b 0.0.0.0:5000 app:app
+gunicorn -w 4 -b 0.0.0.0:5001 app:app
 
 # Or with Docker
 docker-compose -f docker-compose.prod.yml up
@@ -285,25 +282,3 @@ export LOG_LEVEL=DEBUG
 # Docker logs
 docker-compose logs -f ai-meeting-notetaker
 ```
-
-## License
-
-MIT License - see LICENSE file for details.
-
-## Contributing
-
-1. Fork the repository
-2. Create a feature branch
-3. Add tests for new functionality  
-4. Submit a pull request
-
-## Support
-
-For issues and questions:
-- Check the troubleshooting section
-- Review application logs
-- Open a GitHub issue with details
-
----
-
-**Ready to use!** Just run `python app.py` and visit http://localhost:5000
