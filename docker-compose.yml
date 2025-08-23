@@ -1,0 +1,20 @@
+version: '3.8'
+
+services:
+  ai-meeting-notetaker:
+    build: .
+    ports:
+      - "5001:5000"
+    environment:
+      - FLASK_ENV=development
+      - DATABASE_URL=sqlite:///meeting_notetaker.db
+    volumes:
+      - ./logs:/app/logs
+      - ./recordings:/app/recordings
+      - ./meeting_notetaker.db:/app/meeting_notetaker.db
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "curl", "-f", "http://localhost:5000/api/health"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
