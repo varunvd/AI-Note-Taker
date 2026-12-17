@@ -1,9 +1,15 @@
 """
 Database models for AI Meeting Notetaker
 """
-from flask_sqlalchemy import SQLAlchemy
-from datetime import datetime
 import json
+import logging
+
+from flask_sqlalchemy import SQLAlchemy
+from sqlalchemy import inspect, text
+
+from utils.timeutil import utcnow
+
+logger = logging.getLogger('ai_meeting_notetaker')
 
 db = SQLAlchemy()
 
@@ -12,8 +18,8 @@ class User(db.Model):
 
     id = db.Column(db.Integer, primary_key=True)
     email = db.Column(db.String(255), unique=True, nullable=False)
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
-    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = db.Column(db.DateTime, default=utcnow)
+    updated_at = db.Column(db.DateTime, default=utcnow, onupdate=utcnow)
 
     # Relationships
     calendar_connections = db.relationship('CalendarConnection', backref='user', lazy=True, cascade='all, delete-orphan')
@@ -30,8 +36,8 @@ class CalendarConnection(db.Model):
     expires_at = db.Column(db.DateTime)
     status = db.Column(db.String(20), default='active')  # 'active', 'expired', 'revoked'
     last_sync = db.Column(db.DateTime)
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
-    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = db.Column(db.DateTime, default=utcnow)
+    updated_at = db.Column(db.DateTime, default=utcnow, onupdate=utcnow)
 
     __table_args__ = (db.UniqueConstraint('user_id', 'provider', 'email'),)
 
@@ -43,15 +49,15 @@ class Meeting(db.Model):
     description = db.Column(db.Text)
     start_time = db.Column(db.DateTime, nullable=False)
     end_time = db.Column(db.DateTime, nullable=False)
-    platform = db.Column(db.String(50))  # 'zoom', 'teams', 'meet', 'other'
+    platform = db.Column(db.String(50))  # 'zoom', 'teams', 'meet', 'upload', 'other'
     meeting_url = db.Column(db.Text)
     organizer = db.Column(db.String(255))
     attendees_json = db.Column(db.Text)  # JSON array of attendees
     status = db.Column(db.String(50), default='scheduled')  # 'scheduled', 'in_progress', 'completed', 'cancelled'
     is_processed = db.Column(db.Boolean, default=False)
     calendar_connection_id = db.Column(db.Integer, db.ForeignKey('calendar_connections.id'))
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
-    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    created_at = db.Column(db.DateTime, default=utcnow)
+    updated_at = db.Column(db.DateTime, default=utcnow, onupdate=utcnow)
 
     # Relationships
     worker_jobs = db.relationship('WorkerJob', backref='meeting', lazy=True, cascade='all, delete-orphan')
@@ -75,17 +81,20 @@ class WorkerJob(db.Model):
     id = db.Column(db.Integer, primary_key=True)
     meeting_id = db.Column(db.String(255), db.ForeignKey('meetings.id'), nullable=False)
     worker_id = db.Column(db.String(100))
-    status = db.Column(db.String(50), default='pending')  # 'pending', 'assigned', 'joining', 'recording', 'transcribing', 'completed', 'failed'
+    status = db.Column(db.String(50), default='pending', index=True)  # 'pending', 'assigned', 'joining', 'recording', 'transcribing', 'summarizing', 'completed', 'failed'
     scheduled_time = db.Column(db.DateTime, nullable=False)
     started_at = db.Column(db.DateTime)
     completed_at = db.Column(db.DateTime)
     error_message = db.Column(db.Text)
     retry_count = db.Column(db.Integer, default=0)
     max_retries = db.Column(db.Integer, default=3)
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
-    updated_at = db.Column(db.DateTime, default=datetime.utcnow, onupdate=datetime.utcnow)
+    recording_path = db.Column(db.Text)
+    created_at = db.Column(db.DateTime, default=utcnow)
+    updated_at = db.Column(db.DateTime, default=utcnow, onupdate=utcnow)
 
-    __table_args__ = (db.UniqueConstraint('meeting_id', 'status', name='unique_meeting_status'),)
+    # NOTE: the old UniqueConstraint(meeting_id, status) was removed: it made it
+    # impossible to have two failed/completed jobs for one meeting, so retries
+    # and re-scheduling crashed with IntegrityError.
 
 class Transcription(db.Model):
     __tablename__ = 'transcriptions'
@@ -97,7 +106,7 @@ class Transcription(db.Model):
     confidence_score = db.Column(db.Float)
     language = db.Column(db.String(10), default='en')
     speaker_labels_json = db.Column(db.Text)  # JSON for speaker diarization
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    created_at = db.Column(db.DateTime, default=utcnow)
 
     @property
     def speaker_labels(self):
@@ -122,7 +131,7 @@ class MeetingSummary(db.Model):
     action_items_json = db.Column(db.Text)  # JSON array
     participants_json = db.Column(db.Text)  # JSON array
     sentiment = db.Column(db.String(20))  # 'positive', 'neutral', 'negative'
-    created_at = db.Column(db.DateTime, default=datetime.utcnow)
+    created_at = db.Column(db.DateTime, default=utcnow)
 
     @property
     def key_points(self):
@@ -154,7 +163,42 @@ class MeetingSummary(db.Model):
     def participants(self, value):
         self.participants_json = json.dumps(value) if value else None
 
+def _migrate_sqlite_worker_jobs():
+    """
+    Older databases created worker_jobs with UNIQUE(meeting_id, status) and
+    without recording_path. SQLite cannot drop constraints, so rebuild the
+    table once if needed.
+    """
+    engine = db.engine
+    if engine.dialect.name != 'sqlite':
+        return
+    insp = inspect(engine)
+    if 'worker_jobs' not in insp.get_table_names():
+        return
+    columns = {c['name'] for c in insp.get_columns('worker_jobs')}
+    has_bad_constraint = any(
+        set(u['column_names']) == {'meeting_id', 'status'}
+        for u in insp.get_unique_constraints('worker_jobs')
+    )
+    if not has_bad_constraint and 'recording_path' in columns:
+        return
+
+    logger.info("Migrating worker_jobs table to the new schema...")
+    keep = [c for c in columns if c in WorkerJob.__table__.columns]
+    col_list = ', '.join(keep)
+    with engine.begin() as conn:
+        conn.execute(text('ALTER TABLE worker_jobs RENAME TO worker_jobs_old'))
+        WorkerJob.__table__.create(conn)
+        conn.execute(text(f'INSERT INTO worker_jobs ({col_list}) SELECT {col_list} FROM worker_jobs_old'))
+        conn.execute(text('DROP TABLE worker_jobs_old'))
+
+
 def init_db():
-    """Initialize database tables"""
+    """Initialize database tables (and run tiny in-place migrations)."""
+    if db.engine.dialect.name == 'sqlite':
+        # WAL lets the web server read while background workers write
+        with db.engine.connect() as conn:
+            conn.exec_driver_sql('PRAGMA journal_mode=WAL')
+    _migrate_sqlite_worker_jobs()
     db.create_all()
-    print("Database tables created successfully")
+    logger.info("Database ready")

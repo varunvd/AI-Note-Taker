@@ -1,406 +1,289 @@
 """
-Scheduler Service - Manages calendar synchronization and worker scheduling
+Scheduler Service - Manages calendar synchronization and worker scheduling.
+
+Every scheduled task runs inside ONE application context (= one SQLAlchemy
+session). Earlier versions opened nested app contexts per helper, which gave
+each helper its own session: updates made to objects loaded in the outer
+session were silently never committed.
 """
-import time
-import threading
-from datetime import datetime, timedelta
-from typing import List, Dict, Optional
 import hashlib
-import os
+from datetime import datetime, timedelta
+from typing import Dict, List, Optional
+
+from apscheduler.schedulers.background import BackgroundScheduler
 
 from database.models import db, User, CalendarConnection, Meeting, WorkerJob
 from providers.calendar_provider import CalendarProviderFactory
 from utils.logger import setup_logger
-from apscheduler.schedulers.background import BackgroundScheduler
+from utils.timeutil import utcnow, parse_event_time, is_all_day, iso_utc, from_timestamp
 
 logger = setup_logger()
 
+# Statuses that mean "a job for this meeting is already in flight"
+ACTIVE_JOB_STATUSES = ('pending', 'assigned', 'joining', 'recording', 'transcribing', 'summarizing')
+
+JOIN_LEAD_MINUTES = 2      # join this many minutes before start
+LOOKAHEAD_MINUTES = 10     # create jobs for meetings starting within this window
+SYNC_INTERVAL_MINUTES = 5
+
+
 class SchedulerService:
-    def __init__(self):
+    def __init__(self, app):
+        self.app = app
         self.is_running = False
-        self.scheduler = BackgroundScheduler()
+        self.scheduler = BackgroundScheduler(timezone='UTC')
         self.provider_factory = CalendarProviderFactory()
-        self._stop_event = threading.Event()
 
+    # ------------------------------------------------------------------ lifecycle
     def start(self):
-        """Start the scheduler service"""
+        """Start the scheduler (non-blocking)."""
+        if self.is_running:
+            return
         logger.info("Starting Scheduler Service...")
-        self.is_running = True
 
-        # Start the APScheduler
+        now = datetime.now()
+        # Run sync + scheduling right away instead of waiting 5 minutes
+        self.scheduler.add_job(self.sync_all_calendars, 'interval', minutes=SYNC_INTERVAL_MINUTES,
+                               id='calendar_sync', next_run_time=now, max_instances=1, coalesce=True)
+        self.scheduler.add_job(self.schedule_upcoming_meetings, 'interval', minutes=1,
+                               id='meeting_scheduler', next_run_time=now + timedelta(seconds=15),
+                               max_instances=1, coalesce=True)
+        self.scheduler.add_job(self.cleanup_completed_jobs, 'interval', hours=6,
+                               id='cleanup_jobs', max_instances=1)
         self.scheduler.start()
-
-        # Schedule recurring tasks
-        self.scheduler.add_job(
-            func=self.sync_all_calendars,
-            trigger='interval',
-            minutes=5,
-            id='calendar_sync'
-        )
-
-        self.scheduler.add_job(
-            func=self.schedule_upcoming_meetings,
-            trigger='interval',
-            minutes=5,
-            id='meeting_scheduler'
-        )
-
-        self.scheduler.add_job(
-            func=self.cleanup_completed_jobs,
-            trigger='interval',
-            hours=6,
-            id='cleanup_jobs'
-        )
-
-        logger.info("Scheduler Service started successfully")
-
-        # Keep the service running
-        try:
-            while self.is_running and not self._stop_event.is_set():
-                time.sleep(1)
-        except KeyboardInterrupt:
-            self.stop()
+        self.is_running = True
+        logger.info("Scheduler Service started")
 
     def stop(self):
-        """Stop the scheduler service"""
         logger.info("Stopping Scheduler Service...")
         self.is_running = False
-        self.scheduler.shutdown()
-        self._stop_event.set()
-        logger.info("Scheduler Service stopped")
+        if self.scheduler.running:
+            self.scheduler.shutdown(wait=False)
 
-    def get_auth_url(self, provider: str) -> Optional[str]:
-        """Get OAuth authorization URL for calendar provider"""
-        try:
-            provider_instance = self.provider_factory.create_provider(provider)
-            return provider_instance.get_auth_url()
-        except Exception as e:
-            logger.error(f"Failed to get auth URL for {provider}: {e}")
-            return None
+    # ------------------------------------------------------------------ OAuth
+    def get_auth_url(self, provider: str, state: Optional[str] = None) -> Optional[str]:
+        provider_instance = self.provider_factory.create_provider(provider)
+        return provider_instance.get_auth_url(state=state)
 
-    def handle_oauth_callback(self, provider: str, code: str, user_email: str = None) -> bool:
-        """Handle OAuth callback and store credentials"""
-        try:
-            provider_instance = self.provider_factory.create_provider(provider)
-            credentials = provider_instance.exchange_code_for_tokens(code)
-
-            if not credentials:
-                logger.error(f"Failed to exchange code for tokens: {provider}")
-                return False
-
-            return self._store_credentials(provider, credentials, user_email)
-
-        except Exception as e:
-            logger.error(f"Failed to handle OAuth callback for {provider}: {e}")
-            db.session.rollback()
+    def store_credentials(self, provider: str, credentials: dict) -> bool:
+        """Store OAuth credentials (call inside a request/app context)."""
+        user_email = credentials.get('email')
+        if not user_email:
+            logger.error("User email is required to store calendar credentials")
             return False
-
-    def handle_oauth_callback_with_credentials(self, provider: str, credentials: dict, user_email: str) -> bool:
-        """Handle OAuth callback with pre-fetched credentials"""
         try:
-            return self._store_credentials(provider, credentials, user_email)
-        except Exception as e:
-            logger.error(f"Failed to handle OAuth callback with credentials for {provider}: {e}")
-            db.session.rollback()
-            return False
-
-    def _store_credentials(self, provider: str, credentials: dict, user_email: str) -> bool:
-        """Store OAuth credentials in database"""
-        try:
-            # Get or create user
-            if not user_email:
-                logger.error("User email is required for OAuth callback")
-                return False
-                
             user = User.query.filter_by(email=user_email).first()
             if not user:
                 user = User(email=user_email)
                 db.session.add(user)
                 db.session.flush()
 
-            # Store calendar connection
             connection = CalendarConnection.query.filter_by(
-                user_id=user.id,
-                provider=provider,
-                email=credentials.get('email', user_email)
+                user_id=user.id, provider=provider, email=user_email
             ).first()
-
             if not connection:
-                connection = CalendarConnection(
-                    user_id=user.id,
-                    provider=provider,
-                    email=credentials.get('email', user_email)
-                )
+                connection = CalendarConnection(user_id=user.id, provider=provider, email=user_email)
                 db.session.add(connection)
 
             connection.access_token = credentials['access_token']
-            connection.refresh_token = credentials.get('refresh_token')
-            
-            # Convert expires_at from timestamp to datetime
-            expires_at = credentials.get('expires_at')
-            if expires_at:
-                from datetime import datetime
-                connection.expires_at = datetime.fromtimestamp(expires_at)
-            
+            # Google only returns a refresh token on first consent; keep the old one otherwise
+            if credentials.get('refresh_token'):
+                connection.refresh_token = credentials['refresh_token']
+            if credentials.get('expires_at'):
+                connection.expires_at = from_timestamp(credentials['expires_at'])
             connection.status = 'active'
-            connection.last_sync = datetime.utcnow()
-
             db.session.commit()
-            logger.info(f"Successfully stored credentials for {provider}: {user_email}")
-            return True
-
+            logger.info(f"Stored credentials for {provider}: {user_email}")
+            connection_id = connection.id
         except Exception as e:
-            logger.error(f"Failed to store credentials for {provider}: {e}")
+            logger.exception(f"Failed to store credentials for {provider}: {e}")
             db.session.rollback()
             return False
 
-    def sync_all_calendars(self):
-        """Sync events from all connected calendars"""
-        logger.info("Starting calendar sync for all connections...")
-        
-        from app import app
-        with app.app_context():
-            connections = CalendarConnection.query.filter_by(status='active').all()
+        # Pull events immediately so the dashboard isn't empty for 5 minutes
+        try:
+            self._sync_connection(db.session.get(CalendarConnection, connection_id))
+        except Exception as e:
+            logger.warning(f"Initial sync after connect failed: {e}")
+        return True
 
+    def disconnect(self, connection_id: int) -> bool:
+        connection = db.session.get(CalendarConnection, connection_id)
+        if not connection:
+            return False
+        db.session.delete(connection)
+        db.session.commit()
+        return True
+
+    # ------------------------------------------------------------------ calendar sync
+    def sync_all_calendars(self):
+        with self.app.app_context():
+            connections = CalendarConnection.query.filter_by(status='active').all()
+            logger.info(f"Syncing {len(connections)} calendar connection(s)...")
             for connection in connections:
                 try:
-                    self.sync_calendar_connection(connection)
+                    self._sync_connection(connection)
                 except Exception as e:
-                    logger.error(f"Failed to sync calendar connection {connection.id}: {e}")
+                    logger.exception(f"Failed to sync calendar connection {connection.id}: {e}")
+                    db.session.rollback()
 
-    def sync_calendar_connection(self, connection: CalendarConnection):
-        """Sync events from a specific calendar connection"""
-        try:
-            from app import app
-            with app.app_context():
-                # Check if token is expired and refresh if needed
-                if connection.expires_at and connection.expires_at < datetime.utcnow():
-                    logger.info(f"Token expired for {connection.email}, refreshing...")
-                    try:
-                        provider = self.provider_factory.create_provider(
-                            connection.provider,
-                            {
-                                'access_token': connection.access_token,
-                                'refresh_token': connection.refresh_token,
-                                'expires_at': connection.expires_at
-                            }
-                        )
-                        
-                        new_credentials = provider.refresh_access_token()
-                        if new_credentials:
-                            connection.access_token = new_credentials['access_token']
-                            if isinstance(new_credentials['expires_at'], (int, float)):
-                                connection.expires_at = datetime.fromtimestamp(new_credentials['expires_at'])
-                            else:
-                                connection.expires_at = new_credentials['expires_at']
-                            db.session.commit()
-                            logger.info(f"Token refreshed for {connection.email}")
-                        else:
-                            logger.error(f"Failed to refresh token for {connection.email}")
-                            return
-                    except Exception as refresh_error:
-                        logger.error(f"Error refreshing token for {connection.email}: {refresh_error}")
-                        return
-                
-                # Create provider with current credentials
-                provider = self.provider_factory.create_provider(
-                    connection.provider,
-                    {
-                        'access_token': connection.access_token,
-                        'refresh_token': connection.refresh_token,
-                        'expires_at': connection.expires_at
-                    }
-                )
+    def _provider_for(self, connection: CalendarConnection):
+        return self.provider_factory.create_provider(connection.provider, {
+            'access_token': connection.access_token,
+            'refresh_token': connection.refresh_token,
+            'expires_at': connection.expires_at,
+        })
 
-                # Get events for the next 7 days
-                start_time = datetime.utcnow()
-                end_time = start_time + timedelta(days=7)
+    def _ensure_fresh_token(self, connection: CalendarConnection) -> bool:
+        # Refresh a minute early to avoid using a token that expires mid-request
+        if not connection.expires_at or connection.expires_at > utcnow() + timedelta(minutes=1):
+            return True
+        logger.info(f"Refreshing access token for {connection.email}")
+        new_credentials = self._provider_for(connection).refresh_access_token()
+        if not new_credentials:
+            connection.status = 'expired'
+            db.session.commit()
+            logger.error(f"Token refresh failed for {connection.email}; reconnect the calendar")
+            return False
+        connection.access_token = new_credentials['access_token']
+        if new_credentials.get('refresh_token'):
+            connection.refresh_token = new_credentials['refresh_token']
+        connection.expires_at = from_timestamp(new_credentials['expires_at'])
+        db.session.commit()
+        return True
 
-                events = provider.get_events(start_time, end_time)
+    def _sync_connection(self, connection: CalendarConnection):
+        if not self._ensure_fresh_token(connection):
+            return
 
-                for event in events:
-                    self.process_calendar_event(event, connection)
+        start_time = utcnow()
+        end_time = start_time + timedelta(days=7)
+        events = self._provider_for(connection).get_events(start_time, end_time)
 
-                # Update last sync time
-                connection.last_sync = datetime.utcnow()
-                db.session.commit()
+        seen = 0
+        for event in events:
+            try:
+                if self._upsert_meeting(event, connection):
+                    seen += 1
+            except Exception as e:
+                logger.warning(f"Skipping event {event.get('id')}: {e}")
 
-                logger.info(f"Synced {len(events)} events from {connection.provider}: {connection.email}")
+        connection.last_sync = utcnow()
+        db.session.commit()
+        logger.info(f"Synced {seen} meeting(s) from {connection.provider}: {connection.email}")
 
-        except Exception as e:
-            logger.error(f"Failed to sync calendar connection {connection.id}: {e}")
-            db.session.rollback()
+    @staticmethod
+    def generate_meeting_id(event: Dict, connection: CalendarConnection) -> str:
+        """
+        Stable ID per calendar event. The previous implementation hashed the
+        title + start time, so renaming or moving a meeting created a duplicate.
+        Meetings with the same join URL and start time are still deduplicated
+        across calendars so two attendees don't send two bots.
+        """
+        if event.get('meeting_url'):
+            key = f"url:{event['meeting_url']}|{event['start_time']}"
+        else:
+            key = f"event:{connection.provider}:{connection.email}:{event['id']}"
+        return hashlib.sha1(key.encode()).hexdigest()
 
-    def process_calendar_event(self, event: Dict, connection: CalendarConnection):
-        """Process a calendar event and create/update meeting record"""
-        try:
-            from app import app
-            with app.app_context():
-                # Generate meeting ID from event data for deduplication
-                meeting_id = self.generate_meeting_id(event)
+    def _upsert_meeting(self, event: Dict, connection: CalendarConnection) -> bool:
+        if is_all_day(event.get('start_time')):
+            return False  # all-day events are never joinable meetings
+        start = parse_event_time(event['start_time'])
+        end = parse_event_time(event['end_time']) or start + timedelta(hours=1)
 
-                # Check if meeting already exists
-                existing_meeting = Meeting.query.filter_by(id=meeting_id).first()
-
-                if existing_meeting:
-                    # Update existing meeting
-                    self.update_meeting_from_event(existing_meeting, event, connection)
-                else:
-                    # Create new meeting
-                    self.create_meeting_from_event(meeting_id, event, connection)
-
-        except Exception as e:
-            logger.error(f"Failed to process calendar event: {e}")
-
-    def generate_meeting_id(self, event: Dict) -> str:
-        """Generate a unique meeting ID for deduplication"""
-        # Use title, start time, and meeting URL for uniqueness
-        hash_input = f"{event['title']}_{event['start_time']}_{event.get('meeting_url', '')}"
-        return hashlib.md5(hash_input.encode()).hexdigest()
-
-    def create_meeting_from_event(self, meeting_id: str, event: Dict, connection: CalendarConnection):
-        """Create a new meeting from calendar event"""
-        from app import app
-        with app.app_context():
-            meeting = Meeting(
-                id=meeting_id,
-                title=event['title'],
-                description=event.get('description', ''),
-                start_time=datetime.fromisoformat(event['start_time'].replace('Z', '+00:00')),
-                end_time=datetime.fromisoformat(event['end_time'].replace('Z', '+00:00')),
-                platform=event.get('platform', 'other'),
-                meeting_url=event.get('meeting_url'),
-                organizer=event.get('organizer', ''),
-                attendees=event.get('attendees', []),
-                calendar_connection_id=connection.id
-            )
-
+        meeting_id = self.generate_meeting_id(event, connection)
+        meeting = db.session.get(Meeting, meeting_id)
+        if meeting is None:
+            meeting = Meeting(id=meeting_id, calendar_connection_id=connection.id)
             db.session.add(meeting)
-            db.session.commit()
-            logger.info(f"Created new meeting: {meeting.title}")
+            logger.info(f"New meeting: {event['title']}")
 
-    def update_meeting_from_event(self, meeting: Meeting, event: Dict, connection: CalendarConnection):
-        """Update existing meeting from calendar event"""
-        from app import app
-        with app.app_context():
-            meeting.title = event['title']
-            meeting.description = event.get('description', '')
-            meeting.start_time = datetime.fromisoformat(event['start_time'].replace('Z', '+00:00'))
-            meeting.end_time = datetime.fromisoformat(event['end_time'].replace('Z', '+00:00'))
-            meeting.platform = event.get('platform', 'other')
-            meeting.meeting_url = event.get('meeting_url')
-            meeting.organizer = event.get('organizer', '')
-            meeting.attendees = event.get('attendees', [])
-            meeting.updated_at = datetime.utcnow()
+        meeting.title = event.get('title') or 'Untitled meeting'
+        meeting.description = event.get('description', '')
+        meeting.start_time = start
+        meeting.end_time = end
+        meeting.platform = event.get('platform', 'other')
+        meeting.meeting_url = event.get('meeting_url')
+        meeting.organizer = event.get('organizer', '')
+        meeting.attendees = event.get('attendees', [])
+        if event.get('cancelled') and meeting.status == 'scheduled':
+            meeting.status = 'cancelled'
+        return True
 
-            db.session.commit()
-            logger.debug(f"Updated meeting: {meeting.title}")
-
+    # ------------------------------------------------------------------ job scheduling
     def schedule_upcoming_meetings(self):
-        """Schedule workers for upcoming meetings"""
-        logger.debug("Checking for meetings to schedule...")
-
-        try:
-            from app import app
-            
-            with app.app_context():
-                # Find meetings that start within the next 10 minutes and aren't scheduled yet
-                cutoff_time = datetime.utcnow() + timedelta(minutes=10)
-                buffer_time = datetime.utcnow() + timedelta(minutes=2)  # 2-minute buffer
-
+        with self.app.app_context():
+            try:
+                now = utcnow()
                 meetings = Meeting.query.filter(
-                    Meeting.start_time <= cutoff_time,
-                    Meeting.start_time >= buffer_time,
+                    Meeting.start_time <= now + timedelta(minutes=LOOKAHEAD_MINUTES),
+                    Meeting.end_time > now,          # still running is fine: join late
                     Meeting.status == 'scheduled',
-                    Meeting.meeting_url.isnot(None)  # Only meetings with URLs
+                    Meeting.meeting_url.isnot(None),
                 ).all()
-
                 for meeting in meetings:
-                    # Check if worker job already exists with pending status
-                    existing_job = WorkerJob.query.filter_by(
-                        meeting_id=meeting.id,
-                        status='pending'
-                    ).first()
-                    if not existing_job:
-                        self.create_worker_job(meeting)
-        except Exception as e:
-            logger.error(f"Error scheduling upcoming meetings: {e}")
-
-    def create_worker_job(self, meeting: Meeting):
-        """Create a worker job for a meeting"""
-        try:
-            from app import app
-            with app.app_context():
-                # Schedule worker to join 2 minutes before meeting start
-                scheduled_time = meeting.start_time - timedelta(minutes=2)
-
-                worker_job = WorkerJob(
-                    meeting_id=meeting.id,
-                    scheduled_time=scheduled_time,
-                    status='pending'
-                )
-
-                db.session.add(worker_job)
+                    if not has_active_or_finished_job(meeting.id):
+                        create_worker_job(meeting, meeting.start_time - timedelta(minutes=JOIN_LEAD_MINUTES))
                 db.session.commit()
-
-                logger.info(f"Scheduled worker for meeting: {meeting.title} at {scheduled_time}")
-
-        except Exception as e:
-            logger.error(f"Failed to create worker job for meeting {meeting.id}: {e}")
-            db.session.rollback()
+            except Exception as e:
+                logger.exception(f"Error scheduling upcoming meetings: {e}")
+                db.session.rollback()
 
     def cleanup_completed_jobs(self):
-        """Clean up old completed worker jobs"""
-        try:
-            from app import app
-            with app.app_context():
-                cutoff_time = datetime.utcnow() - timedelta(days=7)
-
-                old_jobs = WorkerJob.query.filter(
-                    WorkerJob.status.in_(['completed', 'failed']),
-                    WorkerJob.completed_at < cutoff_time
-                ).all()
-
-                for job in old_jobs:
-                    db.session.delete(job)
-
+        with self.app.app_context():
+            try:
+                cutoff = utcnow() - timedelta(days=7)
+                deleted = WorkerJob.query.filter(
+                    WorkerJob.status.in_(['completed', 'failed', 'cancelled']),
+                    WorkerJob.completed_at < cutoff,
+                ).delete(synchronize_session=False)
                 db.session.commit()
-                logger.info(f"Cleaned up {len(old_jobs)} old worker jobs")
+                logger.info(f"Cleaned up {deleted} old worker job(s)")
+            except Exception as e:
+                logger.exception(f"Failed to clean up old jobs: {e}")
+                db.session.rollback()
 
-        except Exception as e:
-            logger.error(f"Failed to cleanup old jobs: {e}")
-            db.session.rollback()
+    # ------------------------------------------------------------------ queries (request context)
+    def get_upcoming_meetings(self, limit: int = 50) -> List[Dict]:
+        meetings = Meeting.query.filter(
+            Meeting.end_time >= utcnow(),
+            Meeting.status != 'cancelled',
+            Meeting.platform != 'upload',
+        ).order_by(Meeting.start_time.asc()).limit(limit).all()
+        return [meeting_to_dict(m) for m in meetings]
 
-    def get_upcoming_meetings(self) -> List[Dict]:
-        """Get list of upcoming meetings"""
-        try:
-            from app import app
-            with app.app_context():
-                meetings = Meeting.query.filter(
-                    Meeting.start_time >= datetime.utcnow(),
-                    Meeting.status != 'cancelled'
-                ).order_by(Meeting.start_time.asc()).limit(20).all()
 
-                result = []
-                for meeting in meetings:
-                    # Get worker job status if exists
-                    worker_job = WorkerJob.query.filter_by(meeting_id=meeting.id).first()
+# ---------------------------------------------------------------------- shared helpers
+def latest_job(meeting_id: str) -> Optional[WorkerJob]:
+    return WorkerJob.query.filter_by(meeting_id=meeting_id).order_by(WorkerJob.id.desc()).first()
 
-                    result.append({
-                        'id': meeting.id,
-                        'title': meeting.title,
-                        'start_time': meeting.start_time.isoformat(),
-                        'end_time': meeting.end_time.isoformat(),
-                        'platform': meeting.platform,
-                        'meeting_url': meeting.meeting_url,
-                        'organizer': meeting.organizer,
-                        'attendees': meeting.attendees,
-                        'status': meeting.status,
-                        'worker_status': worker_job.status if worker_job else 'not_scheduled'
-                })
 
-                return result
+def has_active_or_finished_job(meeting_id: str) -> bool:
+    """Auto-scheduling creates at most one job per meeting (retries reuse it)."""
+    return WorkerJob.query.filter_by(meeting_id=meeting_id).first() is not None
 
-        except Exception as e:
-            logger.error(f"Failed to get upcoming meetings: {e}")
-            return []
+
+def create_worker_job(meeting: Meeting, scheduled_time: datetime) -> WorkerJob:
+    job = WorkerJob(meeting_id=meeting.id, scheduled_time=scheduled_time, status='pending')
+    db.session.add(job)
+    logger.info(f"Scheduled worker for '{meeting.title}' at {scheduled_time} UTC")
+    return job
+
+
+def meeting_to_dict(meeting: Meeting) -> Dict:
+    job = latest_job(meeting.id)
+    return {
+        'id': meeting.id,
+        'title': meeting.title,
+        'start_time': iso_utc(meeting.start_time),
+        'end_time': iso_utc(meeting.end_time),
+        'platform': meeting.platform,
+        'meeting_url': meeting.meeting_url,
+        'organizer': meeting.organizer,
+        'attendees': meeting.attendees,
+        'status': meeting.status,
+        'worker_status': job.status if job else 'not_scheduled',
+        'worker_error': job.error_message if job else None,
+        'has_transcript': bool(meeting.transcriptions),
+    }
