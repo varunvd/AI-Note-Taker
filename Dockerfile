@@ -1,70 +1,34 @@
-FROM python:3.9-slim
+FROM python:3.11-slim
 
-# Install system dependencies
-RUN apt-get update && apt-get install -y \
-    wget \
-    gnupg \
-    unzip \
-    curl \
-    xvfb \
-    gcc \
-    python3-dev \
-    libasound2 \
-    libatk-bridge2.0-0 \
-    libatk1.0-0 \
-    libatspi2.0-0 \
-    libcairo2 \
-    libcups2 \
-    libdbus-1-3 \
-    libexpat1 \
-    libgbm1 \
-    libglib2.0-0 \
-    libgtk-3-0 \
-    libnspr4 \
-    libnss3 \
-    libpango-1.0-0 \
-    libudev1 \
-    libvulkan1 \
-    libx11-6 \
-    libxcb1 \
-    libxcomposite1 \
-    libxdamage1 \
-    libxext6 \
-    libxfixes3 \
-    libxkbcommon0 \
-    libxrandr2 \
+# Chromium + driver for joining meetings, Xvfb as a virtual display,
+# PulseAudio as a virtual sound card, ffmpeg to record it.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        chromium chromium-driver xvfb pulseaudio pulseaudio-utils ffmpeg curl fonts-liberation \
     && rm -rf /var/lib/apt/lists/*
 
-# Install Chrome for Selenium (use chromium instead of google-chrome for better compatibility)
-RUN apt-get update && apt-get install -y chromium \
-    && rm -rf /var/lib/apt/lists/*
-
-# Set working directory
+RUN useradd --create-home --uid 1000 app
 WORKDIR /app
 
-# Copy requirements first for better caching
 COPY requirements.txt .
-
-# Install Python dependencies
 RUN pip install --no-cache-dir -r requirements.txt
 
-# Copy application code
-COPY . .
+COPY --chown=app:app . .
+RUN chmod +x docker/entrypoint.sh && mkdir -p /app/data /app/logs && chown -R app:app /app/data /app/logs
 
-# Create necessary directories
-RUN mkdir -p logs recordings
+USER app
+ENV PYTHONUNBUFFERED=1 \
+    HOST=0.0.0.0 \
+    PORT=5001 \
+    DISPLAY=:99 \
+    DATABASE_URL=sqlite:////app/data/meeting_notetaker.db \
+    RECORDINGS_DIR=/app/data/recordings \
+    CHROME_BINARY=/usr/bin/chromium \
+    CHROMEDRIVER_PATH=/usr/bin/chromedriver \
+    RECORDING_AUDIO_INPUT=pulse:meetbot.monitor
 
-# Set environment variables
-ENV FLASK_APP=app.py
-ENV PYTHONPATH=/app
-ENV DISPLAY=:99
+EXPOSE 5001
+HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
+    CMD curl -fs http://localhost:5001/api/health || exit 1
 
-# Expose port
-EXPOSE 5000
-
-# Health check
-HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD curl -f http://localhost:5000/api/health || exit 1
-
-# Start command
+ENTRYPOINT ["docker/entrypoint.sh"]
 CMD ["python", "app.py"]

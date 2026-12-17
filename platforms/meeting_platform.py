@@ -2,6 +2,8 @@
 Meeting Platform Factory and Base Classes
 """
 import os
+import re
+import shutil
 import time
 import tempfile
 from abc import ABC, abstractmethod
@@ -13,7 +15,8 @@ from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.common.exceptions import TimeoutException, NoSuchElementException
 from selenium.webdriver.chrome.service import Service
-from webdriver_manager.chrome import ChromeDriverManager
+
+from utils.audio_recorder import AudioRecorder
 
 class MeetingPlatform(ABC):
     """Abstract base class for meeting platforms"""
@@ -24,21 +27,30 @@ class MeetingPlatform(ABC):
         self.is_recording = False
         self.recording_start_time = None
         self.session_id = None
+        self.recorder = AudioRecorder()
 
     @abstractmethod
     def request_join(self) -> Dict:
         """Request to join the meeting"""
         pass
 
-    @abstractmethod
-    def start_recording(self) -> bool:
-        """Start recording the meeting"""
-        pass
+    def start_recording(self, output_path: str) -> None:
+        """Start capturing the meeting audio to output_path (raises if capture isn't set up)."""
+        if not self.driver or not self.session_id:
+            raise RuntimeError('Not in a meeting')
+        self.recorder.start(output_path)
+        self.is_recording = True
+        self.recording_start_time = time.time()
 
-    @abstractmethod
     def stop_recording(self) -> Optional[str]:
-        """Stop recording and return file path"""
-        pass
+        """Stop recording and return the audio file path."""
+        if not self.is_recording:
+            return None
+        self.is_recording = False
+        path = self.recorder.stop()
+        duration = time.time() - (self.recording_start_time or time.time())
+        print(f"Stopped recording {self.session_id} after {duration:.0f}s -> {path}")
+        return path
 
     def is_meeting_ended(self) -> bool:
         """Check if meeting has ended"""
@@ -68,77 +80,62 @@ class MeetingPlatform(ABC):
         if self.driver:
             try:
                 self.driver.quit()
-            except:
+            except Exception:
                 pass
             self.driver = None
+        if getattr(self, '_user_data_dir', None):
+            shutil.rmtree(self._user_data_dir, ignore_errors=True)
+            self._user_data_dir = None
 
     def _setup_chrome_driver(self):
-        """Setup Chrome WebDriver with appropriate options"""
+        """Create a Chrome/Chromium WebDriver for the bot."""
         chrome_options = Options()
-        
-        chrome_options.add_argument('--headless')  # Run in background - DISABLED FOR VISIBILITY
-        
+        if os.getenv('BOT_HEADLESS', 'false').lower() == 'true':
+            # Note: some meeting sites refuse headless browsers; in Docker we use Xvfb instead.
+            chrome_options.add_argument('--headless=new')
         chrome_options.add_argument('--no-sandbox')
         chrome_options.add_argument('--disable-dev-shm-usage')
-        chrome_options.add_argument('--disable-gpu')
-        chrome_options.add_argument('--window-size=1920,1080')
-        chrome_options.add_argument('--use-fake-ui-for-media-stream')  # Auto-allow mic/camera
-        chrome_options.add_argument('--use-fake-device-for-media-stream')
-        chrome_options.add_argument('--disable-web-security')
-        chrome_options.add_argument('--allow-running-insecure-content')
+        chrome_options.add_argument('--window-size=1280,800')
+        # Auto-accept the mic/camera permission prompt. We deliberately do NOT use
+        # --use-fake-device-for-media-stream: that plays a test beep into the meeting.
+        chrome_options.add_argument('--use-fake-ui-for-media-stream')
+        chrome_options.add_argument('--autoplay-policy=no-user-gesture-required')
         chrome_options.add_argument('--disable-blink-features=AutomationControlled')
-        chrome_options.add_experimental_option("excludeSwitches", ["enable-automation"])
+        chrome_options.add_experimental_option('excludeSwitches', ['enable-automation'])
         chrome_options.add_experimental_option('useAutomationExtension', False)
 
-        # User agent to appear as regular browser
-        chrome_options.add_argument('--user-agent=Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36')
+        chrome_binary = os.getenv('CHROME_BINARY')
+        if chrome_binary:
+            chrome_options.binary_location = chrome_binary
 
-        # Set Chrome binary path for macOS
-        import platform
-        if platform.system() == 'Darwin':  # macOS
-            chrome_options.binary_location = '/Applications/Google Chrome.app/Contents/MacOS/Google Chrome'
+        self._user_data_dir = tempfile.mkdtemp(prefix='meetbot-chrome-')
+        chrome_options.add_argument(f'--user-data-dir={self._user_data_dir}')
 
-        # Use completely fresh user data directory for each session
-        import tempfile
-        import uuid
-        user_data_dir = os.path.join(tempfile.gettempdir(), f'chrome_meet_fresh_{uuid.uuid4().hex[:8]}')
-        if not os.path.exists(user_data_dir):
-            os.makedirs(user_data_dir)
-        chrome_options.add_argument(f'--user-data-dir={user_data_dir}')
-        chrome_options.add_argument('--incognito')  # Force incognito mode
-        
-        # Disable headless for debugging (comment out for production)
-        # chrome_options.add_argument('--headless')
-
-        try:
-            # Use Homebrew-installed chromedriver first
-            import subprocess
-            result = subprocess.run(['which', 'chromedriver'], capture_output=True, text=True)
-            if result.returncode == 0:
-                chromedriver_path = result.stdout.strip()
-                service = Service(chromedriver_path)
-                driver = webdriver.Chrome(service=service, options=chrome_options)
-                driver.execute_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
-                return driver
-        except Exception as e:
-            print(f"Homebrew chromedriver failed: {e}")
-            
-            # Fallback: try ChromeDriverManager
-            try:
-                chromedriver_path = ChromeDriverManager().install()
-                if chromedriver_path.endswith('THIRD_PARTY_NOTICES.chromedriver'):
-                    chromedriver_path = chromedriver_path.replace('THIRD_PARTY_NOTICES.chromedriver', 'chromedriver')
-                
-                service = Service(chromedriver_path)
-                driver = webdriver.Chrome(service=service, options=chrome_options)
-                driver.execute_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
-                return driver
-            except Exception as fallback_error:
-                print(f"ChromeDriverManager failed: {fallback_error}")
-                raise e
+        chromedriver = os.getenv('CHROMEDRIVER_PATH') or shutil.which('chromedriver')
+        # With no chromedriver on PATH, Selenium Manager (bundled with Selenium 4.6+)
+        # downloads a matching driver automatically.
+        service = Service(chromedriver) if chromedriver else Service()
+        driver = webdriver.Chrome(service=service, options=chrome_options)
+        driver.execute_script("Object.defineProperty(navigator, 'webdriver', {get: () => undefined})")
+        return driver
 
 class ZoomPlatform(MeetingPlatform):
     """Zoom meeting platform implementation"""
+
+    @staticmethod
+    def web_client_url(meeting_url: str) -> str:
+        """
+        https://us02web.zoom.us/j/123?pwd=abc -> https://us02web.zoom.us/wc/join/123?pwd=abc
+        Going straight to the web client skips the "open the Zoom app?" landing page.
+        """
+        from urllib.parse import urlparse, parse_qs, urlencode
+        parsed = urlparse(meeting_url)
+        match = re.search(r'/(?:j|s|w|wc/join)/(\d+)', parsed.path)
+        if not match:
+            return meeting_url
+        query = {k: v[0] for k, v in parse_qs(parsed.query).items() if k == 'pwd'}
+        q = f"?{urlencode(query)}" if query else ''
+        return f"{parsed.scheme}://{parsed.netloc}/wc/join/{match.group(1)}{q}"
 
     def request_join(self) -> Dict:
         """Request to join Zoom meeting"""
@@ -146,7 +143,7 @@ class ZoomPlatform(MeetingPlatform):
             self.driver = self._setup_chrome_driver()
 
             # Navigate to meeting URL
-            self.driver.get(self.meeting_url)
+            self.driver.get(self.web_client_url(self.meeting_url))
 
             # Wait for page to load
             WebDriverWait(self.driver, 30).until(
@@ -263,52 +260,6 @@ class ZoomPlatform(MeetingPlatform):
                 return False
 
         return False  # Timed out
-
-    def start_recording(self) -> bool:
-        """Start recording Zoom meeting"""
-        if not self.driver or not self.session_id:
-            return False
-
-        try:
-            # Note: This is a simplified version. In practice, you'd need to:
-            # 1. Use browser's media capture APIs
-            # 2. Implement WebRTC audio capture
-            # 3. Handle Zoom's audio streams
-
-            self.is_recording = True
-            self.recording_start_time = time.time()
-
-            # Simulate recording start
-            print(f"Started recording Zoom meeting: {self.session_id}")
-            return True
-
-        except Exception as e:
-            print(f"Error starting Zoom recording: {e}")
-            return False
-
-    def stop_recording(self) -> Optional[str]:
-        """Stop recording Zoom meeting"""
-        if not self.is_recording:
-            return None
-
-        try:
-            self.is_recording = False
-            recording_duration = time.time() - self.recording_start_time if self.recording_start_time else 0
-
-            # In practice, this would save the actual audio recording
-            temp_dir = tempfile.gettempdir()
-            recording_path = os.path.join(temp_dir, f"{self.session_id}_recording.wav")
-            
-            # Placeholder for actual audio recording implementation
-            print(f"Recording would be saved to: {recording_path}")
-            print(f"Recording duration: {recording_duration:.2f} seconds")
-
-            print(f"Stopped recording Zoom meeting: {self.session_id}")
-            return recording_path
-
-        except Exception as e:
-            print(f"Error stopping Zoom recording: {e}")
-            return None
 
 class TeamsPlatform(MeetingPlatform):
     """Microsoft Teams meeting platform implementation"""
@@ -475,44 +426,6 @@ class TeamsPlatform(MeetingPlatform):
                 return False
 
         return False
-
-    def start_recording(self) -> bool:
-        """Start recording Teams meeting"""
-        if not self.driver or not self.session_id:
-            return False
-
-        try:
-            self.is_recording = True
-            self.recording_start_time = time.time()
-
-            print(f"Started recording Teams meeting: {self.session_id}")
-            return True
-
-        except Exception as e:
-            print(f"Error starting Teams recording: {e}")
-            return False
-
-    def stop_recording(self) -> Optional[str]:
-        """Stop recording Teams meeting"""
-        if not self.is_recording:
-            return None
-
-        try:
-            self.is_recording = False
-            recording_duration = time.time() - self.recording_start_time if self.recording_start_time else 0
-
-            temp_dir = tempfile.gettempdir()
-            recording_path = os.path.join(temp_dir, f"{self.session_id}_recording.wav")
-
-            with open(recording_path, 'w') as f:
-                f.write(f"# Teams recording placeholder - Duration: {recording_duration:.2f} seconds\n")
-
-            print(f"Stopped recording Teams meeting: {self.session_id}")
-            return recording_path
-
-        except Exception as e:
-            print(f"Error stopping Teams recording: {e}")
-            return None
 
 class GoogleMeetPlatform(MeetingPlatform):
     """Google Meet platform implementation"""
@@ -940,61 +853,6 @@ class GoogleMeetPlatform(MeetingPlatform):
             print(f"❌ Error joining Google Meet: {e}")
             return {'success': False, 'error': f'Error joining Google Meet: {str(e)}'}
 
-    def start_recording(self) -> bool:
-        """Start recording Google Meet"""
-        if not self.driver or not self.session_id:
-            return False
-
-        try:
-            self.is_recording = True
-            self.recording_start_time = time.time()
-
-            print(f"Started recording Google Meet: {self.session_id}")
-            return True
-
-        except Exception as e:
-            print(f"Error starting Google Meet recording: {e}")
-            return False
-
-    def stop_recording(self) -> Optional[str]:
-        """Stop recording Google Meet"""
-        if not self.is_recording:
-            return None
-
-        try:
-            self.is_recording = False
-            recording_duration = time.time() - self.recording_start_time if self.recording_start_time else 0
-
-            temp_dir = tempfile.gettempdir()
-            recording_path = os.path.join(temp_dir, f"{self.session_id}_recording.wav")
-
-            with open(recording_path, 'w') as f:
-                f.write(f"# Google Meet recording placeholder - Duration: {recording_duration:.2f} seconds\n")
-
-            print(f"Stopped recording Google Meet: {self.session_id}")
-            return recording_path
-
-        except Exception as e:
-            print(f"Error stopping Google Meet recording: {e}")
-            return None
-
-    def cleanup(self):
-        """Clean up resources"""
-        if hasattr(self, 'driver') and self.driver:
-            try:
-                self.driver.quit()
-                print("✅ Chrome driver cleaned up")
-            except Exception as e:
-                print(f"⚠️ Error cleaning up driver: {e}")
-        
-        # Kill any remaining Chrome processes
-        try:
-            import subprocess
-            subprocess.run(['pkill', '-f', 'chrome'], capture_output=True)
-            print("✅ Chrome processes cleaned up")
-        except Exception as e:
-            print(f"⚠️ Error cleaning up Chrome processes: {e}")
-
 class MeetingPlatformFactory:
     """Factory for creating meeting platform instances"""
 
@@ -1009,6 +867,4 @@ class MeetingPlatformFactory:
             return TeamsPlatform(meeting_url)
         elif platform_type == 'meet' or 'meet.google.com' in meeting_url:
             return GoogleMeetPlatform(meeting_url)
-        else:
-            # Default to Zoom platform as fallback
-            return ZoomPlatform(meeting_url)
+        raise ValueError(f"Unsupported meeting platform for URL: {meeting_url}")

@@ -1,136 +1,98 @@
 """
-AI Summary Provider for generating meeting summaries
+AI Summary Provider - turns a transcript into a structured summary.
 """
+import json
 import os
-import re
 from typing import Dict, List, Optional
 
-class AISummaryProvider:
-    """Generates AI-powered meeting summaries"""
+from utils.logger import setup_logger
 
-    def __init__(self):
-        self.openai_key = os.getenv('OPENAI_API_KEY')
+logger = setup_logger()
 
-    def generate_summary(self, transcript: str, meeting_title: str = "", participants: List[str] = None) -> Optional[Dict]:
-        """Generate AI summary from meeting transcript"""
+# Roughly 100k tokens of transcript; longer transcripts are trimmed from the middle.
+MAX_TRANSCRIPT_CHARS = int(os.getenv('SUMMARY_MAX_CHARS', '400000'))
 
-        if self.openai_key:
-            result = self._generate_with_openai(transcript, meeting_title, participants)
-            if result:
-                return result
+SYSTEM_PROMPT = (
+    "You summarize meeting transcripts for the people who attended. Be concrete and faithful to the "
+    "transcript; never invent decisions, owners or dates that weren't said. Reply with a JSON object only."
+)
 
-        # No AI summary service available
-        print("No AI summary service available. Please set OPENAI_API_KEY")
-        return None
-
-    def _generate_with_openai(self, transcript: str, meeting_title: str, participants: List[str]) -> Optional[Dict]:
-        """Generate summary using OpenAI GPT"""
-        try:
-            import openai
-
-            openai.api_key = self.openai_key
-
-            prompt = f"""Please analyze the following meeting transcript and generate a structured summary:
-
-Meeting Title: {meeting_title}
-Participants: {', '.join(participants or [])}
+USER_TEMPLATE = """Meeting title: {title}
+Invited participants: {participants}
 
 Transcript:
+\"\"\"
 {transcript}
+\"\"\"
 
-Please provide:
-1. A concise summary (2-3 sentences)
-2. Key discussion points (bullet points)
-3. Action items with assigned persons
-4. Overall sentiment (positive/neutral/negative)
+Return a JSON object with exactly these keys:
+- "summary": 2-4 sentence overview of what the meeting covered and concluded.
+- "key_points": array of short strings, the main topics, decisions and conclusions.
+- "action_items": array of objects {{"task": string, "owner": string or null, "due": string or null}}.
+- "participants": array of names of people who actually spoke or were referred to as present.
+- "sentiment": one of "positive", "neutral", "negative".
+If the transcript is empty or not a meeting, say so in "summary" and leave the arrays empty."""
 
-Format your response as JSON with keys: summary, key_points, action_items, participants, sentiment"""
 
-            response = openai.ChatCompletion.create(
-                model="gpt-3.5-turbo",
-                messages=[
-                    {"role": "system", "content": "You are a helpful assistant that summarizes meeting transcripts."},
-                    {"role": "user", "content": prompt}
-                ],
-                max_tokens=1000,
-                temperature=0.3
-            )
+class AISummaryProvider:
+    def __init__(self):
+        self.openai_key = os.getenv('OPENAI_API_KEY')
+        self.model = os.getenv('OPENAI_SUMMARY_MODEL', 'gpt-4o-mini')
 
-            content = response.choices[0].message.content
+    def is_configured(self) -> bool:
+        return bool(self.openai_key)
 
-            # Try to parse JSON response
-            import json
-            try:
-                result = json.loads(content)
-                return result
-            except json.JSONDecodeError:
-                # Fallback parsing if not valid JSON
-                return self._parse_openai_response(content)
-
-        except Exception as e:
-            print(f"Error generating OpenAI summary: {e}")
+    def generate_summary(self, transcript: str, meeting_title: str = "",
+                         participants: Optional[List[str]] = None) -> Optional[Dict]:
+        if not self.openai_key or not transcript.strip():
             return None
+        from openai import OpenAI
 
-    def _parse_openai_response(self, content: str) -> Dict:
-        """Parse OpenAI response if not in JSON format"""
-        lines = content.split('\n')
+        if len(transcript) > MAX_TRANSCRIPT_CHARS:
+            half = MAX_TRANSCRIPT_CHARS // 2
+            transcript = transcript[:half] + "\n[... middle of transcript omitted for length ...]\n" + transcript[-half:]
 
-        summary = ""
-        key_points = []
-        action_items = []
-        sentiment = "neutral"
-
-        current_section = None
-
-        for line in lines:
-            line = line.strip()
-            if not line:
-                continue
-
-            if any(word in line.lower() for word in ['summary', 'overview']):
-                current_section = 'summary'
-            elif any(word in line.lower() for word in ['key points', 'discussion', 'main']):
-                current_section = 'key_points'
-            elif any(word in line.lower() for word in ['action', 'todo', 'task']):
-                current_section = 'action_items'
-            elif 'sentiment' in line.lower():
-                current_section = 'sentiment'
-                sentiment_match = re.search(r'(positive|negative|neutral)', line.lower())
-                if sentiment_match:
-                    sentiment = sentiment_match.group(1)
-            elif line.startswith('-') or line.startswith('•') or line.startswith('*'):
-                if current_section == 'key_points':
-                    key_points.append(line[1:].strip())
-                elif current_section == 'action_items':
-                    action_items.append(line[1:].strip())
-            elif current_section == 'summary':
-                if summary:
-                    summary += " " + line
-                else:
-                    summary = line
-
-        return {
-            'summary': summary,
-            'key_points': key_points,
-            'action_items': action_items,
-            'participants': self._extract_participants_from_transcript(content),
-            'sentiment': sentiment
-        }
+        client = OpenAI(api_key=self.openai_key)
+        response = client.chat.completions.create(
+            model=self.model,
+            temperature=0.2,
+            response_format={'type': 'json_object'},
+            messages=[
+                {'role': 'system', 'content': SYSTEM_PROMPT},
+                {'role': 'user', 'content': USER_TEMPLATE.format(
+                    title=meeting_title or 'Untitled',
+                    participants=', '.join(p for p in (participants or []) if p) or 'unknown',
+                    transcript=transcript,
+                )},
+            ],
+        )
+        return normalize_summary(json.loads(response.choices[0].message.content))
 
 
+def normalize_summary(data: Dict) -> Dict:
+    """Coerce model output into the shape the UI expects."""
+    def str_list(value):
+        if not isinstance(value, list):
+            return []
+        return [str(v).strip() for v in value if str(v).strip()]
 
-    def _extract_participants_from_transcript(self, transcript: str) -> List[str]:
-        """Extract participant names from transcript"""
-        # Look for speaker patterns like "**Name:**" or "Name:"
-        patterns = [
-            r'\*\*([A-Za-z]+):\*\*',  # **Name:**
-            r'^([A-Za-z]+):\s',  # Name: at start of line
-        ]
+    actions = []
+    for item in data.get('action_items') or []:
+        if isinstance(item, dict):
+            task = str(item.get('task') or item.get('description') or '').strip()
+            if task:
+                actions.append({'task': task, 'owner': item.get('owner') or None, 'due': item.get('due') or None})
+        elif str(item).strip():
+            actions.append({'task': str(item).strip(), 'owner': None, 'due': None})
 
-        participants = set()
+    sentiment = str(data.get('sentiment') or 'neutral').lower()
+    if sentiment not in ('positive', 'neutral', 'negative'):
+        sentiment = 'neutral'
 
-        for pattern in patterns:
-            matches = re.findall(pattern, transcript, re.MULTILINE)
-            participants.update(matches)
-
-        return list(participants)
+    return {
+        'summary': str(data.get('summary') or '').strip(),
+        'key_points': str_list(data.get('key_points')),
+        'action_items': actions,
+        'participants': str_list(data.get('participants')),
+        'sentiment': sentiment,
+    }
